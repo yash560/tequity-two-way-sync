@@ -5,6 +5,14 @@ import crypto from "node:crypto";
 export type ObjectType = "Customer" | "Contact";
 export type SourceType = "salesforce" | "portal";
 
+export class ConflictError extends Error {
+  public readonly statusCode = 409;
+  constructor(message: string) {
+    super(message);
+    this.name = "ConflictError";
+  }
+}
+
 export interface CustomerRecord {
   id: string;
   salesforceId: string | null;
@@ -55,7 +63,8 @@ export interface OutboxJob {
   recordId: string;
   operation: "CREATE" | "UPDATE";
   payload: Record<string, string | null>;
-  status: "PENDING" | "DONE" | "DEAD";
+  status: "PENDING" | "IN_FLIGHT" | "DONE" | "DEAD";
+  errorReason?: string;
   attempts: number;
   nextRetryAt: number; // epoch ms
   createdAt: string;
@@ -123,6 +132,29 @@ export class DurableStore {
     return incomingEventId > current.lastEventId;
   }
 
+  private resolveInboundCustomer(
+    db: DbSnapshot,
+    salesforceId: string,
+    changedBy: string,
+    occurredAt: string
+  ): string {
+    const existing = Object.values(db.customers).find(
+      (c) => c.salesforceId === salesforceId
+    );
+    if (existing) return existing.id;
+    const id = crypto.randomUUID();
+    db.customers[id] = {
+      id,
+      salesforceId,
+      name: "Stub Customer",
+      status: "Active",
+      ownerEmail: changedBy,
+      rowVersion: 1,
+      updatedAt: occurredAt,
+    };
+    return id;
+  }
+
   applyInboundWebhook(input: {
     eventId: string;
     salesforceId: string;
@@ -130,6 +162,7 @@ export class DurableStore {
     occurredAt: string;
     changedBy: string;
     changedFields: Record<string, string | null>;
+    customerSalesforceId?: string;
   }): { status: "duplicate" | "loop_dropped" | "applied" } {
     if (input.changedBy === "sync-bot@tequity.tech") {
       return { status: "loop_dropped" };
@@ -141,7 +174,7 @@ export class DurableStore {
     }
     db.inboundEvents[input.eventId] = new Date().toISOString();
 
-    let recordId: string | undefined;
+    let recordId: string;
     if (input.objectType === "Customer") {
       const existing = Object.values(db.customers).find(
         (c) => c.salesforceId === input.salesforceId
@@ -168,11 +201,18 @@ export class DurableStore {
         recordId = existing.id;
       } else {
         recordId = crypto.randomUUID();
-        const fallbackCust = Object.values(db.customers)[0]?.id ?? "unknown";
+        const parentId = input.customerSalesforceId
+          ? this.resolveInboundCustomer(
+              db,
+              input.customerSalesforceId,
+              input.changedBy,
+              input.occurredAt
+            )
+          : Object.values(db.customers)[0]?.id ?? "unknown";
         db.contacts[recordId] = {
           id: recordId,
           salesforceId: input.salesforceId,
-          customerId: input.changedFields.customerId ?? fallbackCust,
+          customerId: parentId,
           fullName: input.changedFields.fullName ?? "Unnamed Contact",
           phone: input.changedFields.phone ?? null,
           email: input.changedFields.email ?? null,
@@ -225,16 +265,168 @@ export class DurableStore {
     return { status: "applied" };
   }
 
+  portalCreateCustomer(input: {
+    name: string;
+    status: string;
+    ownerEmail: string;
+    occurredAt?: string;
+  }): { customer: CustomerRecord; job: OutboxJob } {
+    const db = this.load();
+    const id = crypto.randomUUID();
+    const occurredAt = input.occurredAt ?? new Date().toISOString();
+    const eventId = `prt_${crypto.randomUUID()}`;
+
+    const customer: CustomerRecord = {
+      id,
+      salesforceId: null,
+      name: input.name,
+      status: input.status,
+      ownerEmail: input.ownerEmail,
+      rowVersion: 1,
+      updatedAt: occurredAt,
+    };
+    db.customers[id] = customer;
+
+    const fields: Record<string, string | null> = {
+      name: input.name,
+      status: input.status,
+      ownerEmail: input.ownerEmail,
+    };
+    for (const [field, val] of Object.entries(fields)) {
+      const fsKey = `Customer:${id}:${field}`;
+      db.fieldState[fsKey] = {
+        key: fsKey,
+        lastOccurredAt: occurredAt,
+        lastEventId: eventId,
+        lastSource: "portal",
+      };
+      db.fieldHistory.push({
+        id: db.nextHistoryId++,
+        objectType: "Customer",
+        recordId: id,
+        fieldName: field,
+        oldValue: null,
+        newValue: val,
+        changedBy: input.ownerEmail,
+        source: "portal",
+        occurredAt,
+        applied: true,
+        recordedAt: new Date().toISOString(),
+      });
+    }
+
+    const job: OutboxJob = {
+      id: db.nextOutboxId++,
+      objectType: "Customer",
+      recordId: id,
+      operation: "CREATE",
+      payload: fields,
+      status: "PENDING",
+      attempts: 0,
+      nextRetryAt: Date.now(),
+      createdAt: occurredAt,
+    };
+    db.syncOutbox.push(job);
+    this.save(db);
+    return { customer, job };
+  }
+
+  portalCreateContact(input: {
+    customerId: string;
+    fullName: string;
+    phone?: string | null;
+    email?: string | null;
+    city?: string | null;
+    ownerEmail: string;
+    occurredAt?: string;
+  }): { contact: ContactRecord; job: OutboxJob } {
+    const db = this.load();
+    if (!db.customers[input.customerId]) {
+      throw new Error(`Parent customer ${input.customerId} not found`);
+    }
+    const id = crypto.randomUUID();
+    const occurredAt = input.occurredAt ?? new Date().toISOString();
+    const eventId = `prt_${crypto.randomUUID()}`;
+
+    const contact: ContactRecord = {
+      id,
+      salesforceId: null,
+      customerId: input.customerId,
+      fullName: input.fullName,
+      phone: input.phone ?? null,
+      email: input.email ?? null,
+      city: input.city ?? null,
+      ownerEmail: input.ownerEmail,
+      rowVersion: 1,
+      updatedAt: occurredAt,
+    };
+    db.contacts[id] = contact;
+
+    const fields: Record<string, string | null> = {
+      fullName: input.fullName,
+      phone: contact.phone,
+      email: contact.email,
+      city: contact.city,
+      ownerEmail: input.ownerEmail,
+    };
+    for (const [field, val] of Object.entries(fields)) {
+      const fsKey = `Contact:${id}:${field}`;
+      db.fieldState[fsKey] = {
+        key: fsKey,
+        lastOccurredAt: occurredAt,
+        lastEventId: eventId,
+        lastSource: "portal",
+      };
+      db.fieldHistory.push({
+        id: db.nextHistoryId++,
+        objectType: "Contact",
+        recordId: id,
+        fieldName: field,
+        oldValue: null,
+        newValue: val,
+        changedBy: input.ownerEmail,
+        source: "portal",
+        occurredAt,
+        applied: true,
+        recordedAt: new Date().toISOString(),
+      });
+    }
+
+    const job: OutboxJob = {
+      id: db.nextOutboxId++,
+      objectType: "Contact",
+      recordId: id,
+      operation: "CREATE",
+      payload: fields,
+      status: "PENDING",
+      attempts: 0,
+      nextRetryAt: Date.now(),
+      createdAt: occurredAt,
+    };
+    db.syncOutbox.push(job);
+    this.save(db);
+    return { contact, job };
+  }
+
   portalEditContact(input: {
     recordId: string;
     editedBy: string;
     changedFields: Record<string, string | null>;
+    expectedRowVersion?: number;
     occurredAt?: string;
   }): OutboxJob {
     const db = this.load();
     const contact = db.contacts[input.recordId];
     if (!contact) {
       throw new Error(`Contact ${input.recordId} not found`);
+    }
+    if (
+      input.expectedRowVersion !== undefined &&
+      contact.rowVersion !== input.expectedRowVersion
+    ) {
+      throw new ConflictError(
+        `Version mismatch: expected ${input.expectedRowVersion}, actual ${contact.rowVersion}`
+      );
     }
 
     const occurredAt = input.occurredAt ?? new Date().toISOString();
@@ -243,14 +435,19 @@ export class DurableStore {
 
     for (const [field, newValue] of Object.entries(input.changedFields)) {
       const fsKey = `Contact:${contact.id}:${field}`;
+      const currentState = db.fieldState[fsKey];
       const oldValue = (target[field] as string | null | undefined) ?? null;
-      target[field] = newValue;
-      db.fieldState[fsKey] = {
-        key: fsKey,
-        lastOccurredAt: occurredAt,
-        lastEventId: eventId,
-        lastSource: "portal",
-      };
+      const applied = this.isNewer(occurredAt, eventId, currentState);
+
+      if (applied) {
+        target[field] = newValue;
+        db.fieldState[fsKey] = {
+          key: fsKey,
+          lastOccurredAt: occurredAt,
+          lastEventId: eventId,
+          lastSource: "portal",
+        };
+      }
       db.fieldHistory.push({
         id: db.nextHistoryId++,
         objectType: "Contact",
@@ -261,7 +458,7 @@ export class DurableStore {
         changedBy: input.editedBy,
         source: "portal",
         occurredAt,
-        applied: true,
+        applied,
         recordedAt: new Date().toISOString(),
       });
     }
@@ -285,12 +482,29 @@ export class DurableStore {
     return job;
   }
 
-  getReadyOutboxJobs(limit = 20): OutboxJob[] {
+  claimReadyOutboxJobs(limit = 20): OutboxJob[] {
     const db = this.load();
     const now = Date.now();
-    return db.syncOutbox
-      .filter((j) => j.status === "PENDING" && j.nextRetryAt <= now)
-      .slice(0, limit);
+    const inFlightKeys = new Set(
+      db.syncOutbox
+        .filter((j) => j.status === "IN_FLIGHT")
+        .map((j) => `${j.objectType}:${j.recordId}`)
+    );
+
+    const claimed: OutboxJob[] = [];
+    for (const job of db.syncOutbox) {
+      if (claimed.length >= limit) break;
+      const key = `${job.objectType}:${job.recordId}`;
+      if (job.status === "PENDING" && job.nextRetryAt <= now && !inFlightKeys.has(key)) {
+        job.status = "IN_FLIGHT";
+        inFlightKeys.add(key);
+        claimed.push({ ...job });
+      }
+    }
+    if (claimed.length > 0) {
+      this.save(db);
+    }
+    return claimed;
   }
 
   markOutboxDone(jobId: number, salesforceId?: string): void {
@@ -312,8 +526,43 @@ export class DurableStore {
     const db = this.load();
     const job = db.syncOutbox.find((j) => j.id === jobId);
     if (!job) return;
+    job.status = "PENDING";
     job.attempts += 1;
     job.nextRetryAt = Date.now() + delayMs;
     this.save(db);
+  }
+
+  markOutboxDead(jobId: number, reason: string): void {
+    const db = this.load();
+    const job = db.syncOutbox.find((j) => j.id === jobId);
+    if (!job) return;
+    job.status = "DEAD";
+    job.errorReason = reason;
+    this.save(db);
+  }
+
+  reconcileFromSalesforce(
+    records: Array<{
+      salesforceId: string;
+      objectType: ObjectType;
+      lastModifiedDate: string;
+      lastModifiedBy: string;
+      fields: Record<string, string | null>;
+    }>
+  ): number {
+    let appliedCount = 0;
+    for (const rec of records) {
+      if (rec.lastModifiedBy === "sync-bot@tequity.tech") continue;
+      const res = this.applyInboundWebhook({
+        eventId: `reconcile_${rec.salesforceId}_${rec.lastModifiedDate}`,
+        salesforceId: rec.salesforceId,
+        objectType: rec.objectType,
+        occurredAt: rec.lastModifiedDate,
+        changedBy: rec.lastModifiedBy,
+        changedFields: rec.fields,
+      });
+      if (res.status === "applied") appliedCount += 1;
+    }
+    return appliedCount;
   }
 }

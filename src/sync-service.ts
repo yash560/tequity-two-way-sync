@@ -9,6 +9,13 @@ export class TokenBucket {
     this.intervalMs = Math.ceil(1000 / rps);
   }
 
+  pauseFor(ms: number): void {
+    const resumeAt = Date.now() + ms;
+    if (resumeAt > this.nextAvailableAt) {
+      this.nextAvailableAt = resumeAt;
+    }
+  }
+
   async acquire(): Promise<void> {
     const now = Date.now();
     const waitMs = Math.max(0, this.nextAvailableAt - now);
@@ -20,12 +27,19 @@ export class TokenBucket {
 }
 
 export async function startWebhookServer(
-  store: DurableStore
+  store: DurableStore,
+  webhookSecret = "test-webhook-secret"
 ): Promise<{ url: string; close: () => Promise<void> }> {
   const server = http.createServer(async (req, res) => {
     if (req.method !== "POST" || req.url !== "/webhooks/salesforce") {
       res.writeHead(404);
       res.end("Not Found");
+      return;
+    }
+
+    if (req.headers["x-webhook-secret"] !== webhookSecret) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized webhook signature" }));
       return;
     }
 
@@ -38,6 +52,7 @@ export async function startWebhookServer(
       occurredAt: string;
       changedBy: string;
       changedFields: Record<string, string | null>;
+      customerSalesforceId?: string;
     };
 
     const result = store.applyInboundWebhook({
@@ -47,6 +62,7 @@ export async function startWebhookServer(
       occurredAt: body.occurredAt,
       changedBy: body.changedBy,
       changedFields: body.changedFields,
+      customerSalesforceId: body.customerSalesforceId,
     });
 
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -69,7 +85,7 @@ export async function drainOutboxOnce(
   sfBaseUrl: string,
   bucket: TokenBucket
 ): Promise<{ processed: number; failed: number }> {
-  const jobs = store.getReadyOutboxJobs(20);
+  const jobs = store.claimReadyOutboxJobs(20);
   let processed = 0;
   let failed = 0;
 
@@ -85,31 +101,33 @@ export async function drainOutboxOnce(
       continue;
     }
 
-    // Dependency gate: Contact CREATE waits until parent Customer has salesforceId
-    if (job.objectType === "Contact" && job.operation === "CREATE") {
+    const isCreate = job.operation === "CREATE" || !record.salesforceId;
+    const outboundBody: Record<string, string | null> = { ...job.payload };
+
+    if (job.objectType === "Contact" && isCreate) {
       const contact = db.contacts[job.recordId];
       const parent = db.customers[contact.customerId];
-      if (parent && !parent.salesforceId) {
+      if (!parent || !parent.salesforceId) {
         store.markOutboxRetry(job.id, 200);
         continue;
       }
+      outboundBody.customerSalesforceId = parent.salesforceId;
     }
 
     await bucket.acquire();
 
-    const isCreate = job.operation === "CREATE" || !record.salesforceId;
     const url = isCreate
-      ? `${sfBaseUrl}/services/data/v61.0/sobjects/${job.objectType}`
+      ? `${sfBaseUrl}/services/data/v61.0/sobjects/${job.objectType}/portal_uuid__c/${job.recordId}`
       : `${sfBaseUrl}/services/data/v61.0/sobjects/${job.objectType}/${record.salesforceId}`;
 
     try {
       const resp = await fetch(url, {
-        method: isCreate ? "POST" : "PATCH",
+        method: "PATCH",
         headers: {
           "Content-Type": "application/json",
           "x-sf-actor": "sync-bot@tequity.tech",
         },
-        body: JSON.stringify(job.payload),
+        body: JSON.stringify(outboundBody),
       });
 
       if (resp.ok) {
@@ -117,20 +135,53 @@ export async function drainOutboxOnce(
         store.markOutboxDone(job.id, isCreate ? data.id : undefined);
         processed += 1;
       } else if (resp.status === 429) {
-        const retryAfter = Number(resp.headers.get("retry-after") ?? "1") * 1000;
-        store.markOutboxRetry(job.id, retryAfter);
+        const retryAfterMs = Number(resp.headers.get("retry-after") ?? "1") * 1000;
+        bucket.pauseFor(retryAfterMs);
+        store.markOutboxRetry(job.id, retryAfterMs);
+        failed += 1;
+      } else if (resp.status >= 400 && resp.status < 500) {
+        const errText = await resp.text();
+        store.markOutboxDead(job.id, `HTTP ${resp.status}: ${errText}`);
         failed += 1;
       } else {
-        const backoff = Math.min(5000, 100 * 2 ** job.attempts);
+        const jitter = Math.floor(Math.random() * 100);
+        const backoff = Math.min(60_000, 1000 * 2 ** job.attempts) + jitter;
         store.markOutboxRetry(job.id, backoff);
         failed += 1;
       }
     } catch {
-      const backoff = Math.min(5000, 100 * 2 ** job.attempts);
+      const jitter = Math.floor(Math.random() * 100);
+      const backoff = Math.min(60_000, 1000 * 2 ** job.attempts) + jitter;
       store.markOutboxRetry(job.id, backoff);
       failed += 1;
     }
   }
 
   return { processed, failed };
+}
+
+export async function runReconciliationSweep(
+  store: DurableStore,
+  sfBaseUrl: string,
+  bucket: TokenBucket,
+  sinceIso: string
+): Promise<number> {
+  await bucket.acquire();
+  const resp = await fetch(
+    `${sfBaseUrl}/services/data/v61.0/query?since=${encodeURIComponent(sinceIso)}`,
+    { method: "GET" }
+  );
+  if (!resp.ok) {
+    throw new Error(`Reconciliation query failed: HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as {
+    records: Array<{
+      salesforceId: string;
+      objectType: ObjectType;
+      lastModifiedDate: string;
+      lastModifiedBy: string;
+      fields: Record<string, string | null>;
+    }>;
+  };
+  return store.reconcileFromSalesforce(data.records);
 }
