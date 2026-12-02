@@ -20,10 +20,10 @@ Before locking the architecture, the following gaps in the brief are closed with
 
 3. **Missed webhooks during a 6-hour Salesforce outage**
    - *Assumption:* Webhooks Salesforce attempted to send while unreachable for 6 hours **may be permanently lost** (webhook retry windows expire). Therefore, we assume Salesforce exposes a `LastModifiedDate` query/polling endpoint (`GET /services/data/vXX.0/query/?q=...`) for a post-outage reconciliation sweep.
-   - *What changes if webhooks are guaranteed to replay:* If Salesforce queues and replays all missed webhooks for >6 hours, the reconciliation sweep becomes a lightweight verification job rather than a required recovery path.
+   - *What changes if Salesforce does NOT expose a change-query API:* Missed Salesforce edits during the 6-hour outage would be permanently lost unless we run a full 5M-record bulk export and diff on recovery (using Salesforce Bulk API 2.0 or ~2,500 paginated queries of 2,000 records).
 
 4. **Concurrent portal edits to the same field**
-   - *Assumption:* The portal uses **optimistic concurrency control** (`row_version` check on save). If Finance User B tries to save a stale form after Finance User A already saved, the portal returns `409 Conflict` and shows User A's new value so User B can intentionally confirm or merge.
+   - *Assumption:* The portal uses **optimistic concurrency control** (`row_version` check on save). If Finance User B tries to save a stale form after Finance User A already saved, the portal returns `409 Conflict` and shows User A's new value so User B can intentionally confirm or merge. (Record-level `row_version` means two users editing different fields on the same record concurrently also trigger a reload; field-level versions can replace this if needed.)
    - *What changes if blind last-save-wins:* If the portal allows blind overwrites without version checks, User B's save still stamps a newer server timestamp, records both edits in `field_history`, and sends User B's value to Salesforce.
 
 5. **Timestamp and actor on a portal edit**
@@ -38,6 +38,7 @@ Before locking the architecture, the following gaps in the brief are closed with
 7. **Create dependency: Contact referencing a newly created Customer (additional question)**
    - *Question:* Can a portal user create a new Customer and a new Contact under that Customer in the same minute before Salesforce has assigned a `salesforce_id` to the Customer?
    - *Assumption:* Yes. The portal assigns internal UUIDs immediately and the Sync Worker resolves the parent Customer's `salesforce_id` before sending the child Contact create.
+   - *What changes if the other way:* If the portal blocks Contact creation until the parent Customer has a `salesforce_id`, we eliminate the worker dependency gate at the cost of forcing portal users to wait up to 30 seconds after creating a Customer.
 
 ---
 
@@ -79,11 +80,13 @@ Sales User                          Finance / CS User
 
 ## 3. Subproblems in Build Order (Risk-First)
 
-1. **Canonical Identity & Per-Field State + History Schema (Postgres):** Highest risk is data corruption or losing audit history at 5M records. Lock the schema and indexes first.
-2. **Inbound Idempotency, Out-of-Order Protection & Loop Suppression:** Webhooks are unreliable (duplicates, reordering, echoes). Getting the state machine right prevents infinite loops and silent overwrites.
-3. **Durable Transactional Outbox & Rate-Limited Sync Worker:** Ensures zero lost portal edits across a 6-hour Salesforce outage and strict adherence to the 100 req/s cap.
-4. **Create Dependency Ordering (Customer before Contact):** Prevents foreign-key failures when creating a Contact whose parent Customer is still in the outbox.
-5. **Post-Outage Reconciliation Sweep:** Closes the gap for webhooks dropped by Salesforce during extended downtime.
+Each subproblem introduces a component only when needed:
+
+1. **Canonical Identity & Per-Field State + History Schema:** Highest risk is data corruption or losing audit history at 5M records. *Components added:* PostgreSQL (`customers`, `contacts`, `field_state`, `field_history`).
+2. **Inbound Idempotency, Out-of-Order Protection & Loop Suppression:** Webhooks are unreliable (duplicates, reordering, echoes). Getting the state machine right prevents infinite loops and silent overwrites. *Components added:* Portal Webhook Endpoint + `inbound_events`.
+3. **Durable Transactional Outbox & Rate-Limited Outbound Sync:** Ensures zero lost portal edits across a 6-hour Salesforce outage and strict adherence to the 100 req/s cap. *Components added:* `sync_outbox` + Portal Sync Worker + TokenBucket rate limiter.
+4. **Create Dependency Ordering (Customer before Contact):** Prevents foreign-key failures when creating a Contact whose parent Customer is still in the outbox. *Components added:* Outbox dependency gate in Sync Worker.
+5. **Post-Outage Reconciliation Sweep:** Closes the gap for webhooks dropped by Salesforce during extended downtime. *Components added:* Scheduled/post-outage `LastModifiedDate` poller in Sync Worker.
 
 ---
 
@@ -116,6 +119,8 @@ CREATE TABLE contacts (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE INDEX idx_contacts_customer_id ON contacts (customer_id);
+
 -- 2. Per-field concurrency state (enforces field-level LWW)
 -- ~5M * ~5 fields = ~25M rows; compact & indexed on (object_type, record_id, field_name)
 CREATE TABLE field_state (
@@ -144,6 +149,8 @@ CREATE TABLE field_history (
     PRIMARY KEY (id, occurred_at)
 ) PARTITION BY RANGE (occurred_at);
 
+CREATE INDEX idx_field_history_record ON field_history (object_type, record_id, occurred_at DESC);
+
 -- 4. Inbound webhook deduplication log (7-day rolling retention)
 CREATE TABLE inbound_events (
     event_id        TEXT PRIMARY KEY,
@@ -165,6 +172,7 @@ CREATE TABLE sync_outbox (
 
 CREATE INDEX idx_outbox_ready ON sync_outbox (next_retry_at, id)
     WHERE status = 'PENDING';
+-- Retention: daily cron purges DONE rows older than 7 days to prevent bloat (~1.7M rows/day at 20/s).
 ```
 
 ---
@@ -175,7 +183,7 @@ CREATE INDEX idx_outbox_ready ON sync_outbox (next_retry_at, id)
 2. **Loop Check:** If `changedBy == 'sync-bot@tequity.tech'` (our Integration User), return `200 OK` immediately without touching the database.
 3. **Begin Postgres Transaction:**
    - **Deduplicate:** `INSERT INTO inbound_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING`. If 0 rows inserted, commit and return `200 OK` (duplicate webhook).
-   - **Resolve Record:** Look up `record_id` by `salesforce_id` (for `UPDATE`), or generate a new `UUID` (for `CREATE`).
+   - **Resolve Record:** Look up `record_id` by `salesforce_id`. If not found (either a `CREATE`, or an `UPDATE` arriving before its `CREATE` webhook), upsert a stub record keyed by `salesforce_id`; if a `Contact` webhook arrives before its parent `Customer` webhook, upsert a placeholder `Customer` with `salesforce_id` so the foreign key succeeds and fills in when the parent webhook arrives.
    - **Per-Field LWW Check:** For each `(field, new_value)` in `changedFields`:
      - Lock or upsert `field_state` for `(object_type, record_id, field)`.
      - Compare `(occurredAt, eventId)` against `(last_occurred_at, last_event_id)`.
@@ -189,20 +197,20 @@ CREATE INDEX idx_outbox_ready ON sync_outbox (next_retry_at, id)
 ## 6. The Outbound Path (Portal Edit to Salesforce)
 
 1. **Portal Save:**
-   - Backend stamps `occurred_at = NOW()` (UTC) and `edited_by = session.user_email`.
+   - Backend stamps `occurred_at = NOW()` (UTC), generates `event_id = 'prt_' || gen_random_uuid()`, and sets `edited_by = session.user_email`.
    - In **one Postgres transaction**:
      - Check `row_version` (optimistic lock; return `409` on mismatch).
      - Update `customers` or `contacts` (increment `row_version`).
-     - Update `field_state` for each edited field (`last_occurred_at = occurred_at`, `last_source = 'portal'`).
+     - Update `field_state` for each edited field (`last_occurred_at = occurred_at`, `last_event_id = event_id`, `last_source = 'portal'`).
      - Append each edited field to `field_history` (`applied = TRUE`).
-     - Insert a row into `sync_outbox` (`status = 'PENDING'`).
+     - Insert a row into `sync_outbox` (`status = 'PENDING'`) containing only the `changedFields`.
 2. **Sync Worker Execution:**
-   - Worker polls `sync_outbox` using `SELECT ... FROM sync_outbox WHERE status = 'PENDING' AND next_retry_at <= NOW() ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED`.
-   - **Dependency Gate:** If `object_type = 'Contact'` and `operation = 'CREATE'`, check that its parent `customer_id` already has a non-null `salesforce_id`. If not, defer (`next_retry_at = NOW() + 2s`).
-   - **Rate Limiter:** Acquire 1 token from a distributed/shared token bucket capped at **70 req/s** (burst 100) before making the HTTPS call.
+   - Worker claims rows using `FOR UPDATE SKIP LOCKED` **with per-record serialization**: it only picks the oldest `PENDING` row for a `(object_type, record_id)` when no other row for that record is currently `IN_FLIGHT`, marking it `IN_FLIGHT` before releasing the DB lock. This guarantees `CREATE` finishes before `UPDATE` and prevents out-of-order `PATCH`es.
+   - **Dependency Gate:** If `object_type = 'Contact'` and `operation = 'CREATE'`, check that its parent `customer_id` already has a non-null `salesforce_id`. If not, defer (`status = 'PENDING'`, `next_retry_at = NOW() + 2s`).
+   - **Rate Limiter:** Acquire 1 token from a distributed/shared token bucket paced strictly under **70 req/s** before making the HTTPS call.
    - **Call Salesforce Record API:** Authenticate as `sync-bot@tequity.tech`.
-     - `CREATE` -> `POST /services/data/vXX.0/sobjects/{Type}/` -> store returned `salesforce_id` on local record, mark outbox `DONE`.
-     - `UPDATE` -> `PATCH /services/data/vXX.0/sobjects/{Type}/{salesforce_id}` -> mark outbox `DONE`.
+     - `CREATE` -> `PATCH /services/data/vXX.0/sobjects/{Type}/portal_uuid__c/{record_id}` (idempotent External ID upsert so a crash after SF commits never creates a duplicate on retry) -> store returned `salesforce_id` on local record, mark outbox `DONE`.
+     - `UPDATE` -> `PATCH /services/data/vXX.0/sobjects/{Type}/{salesforce_id}` sending **only** `changedFields` from `sync_outbox.payload` (never the full row) -> mark outbox `DONE`.
    - **Error Handling:**
      - `429 Too Many Requests`: Honor `Retry-After` header, pause token bucket globally for the wait window, requeue as `PENDING`.
      - `5xx` or network timeout: Exponential backoff (`min(60s, 2^attempts)` + jitter), increment `attempts`, keep `PENDING`.
@@ -213,8 +221,8 @@ CREATE INDEX idx_outbox_ready ON sync_outbox (next_retry_at, id)
 ## 7. Conflict Rule (When Both Sides Change the Same Record)
 
 - **Different fields:** Because `field_state` tracks `last_occurred_at` **per field** (not per record), a Salesforce edit to `phone` and a Portal edit to `city` touch disjoint rows in `field_state`. Both updates succeed and survive on both systems.
-- **Same field:** We apply **Field-Level Last-Write-Wins (LWW)** using `occurred_at` (UTC).
-  - If timestamps are identical to the millisecond, tie-break deterministically on `(occurred_at, event_id)` where portal edits generate synthetic `event_id`s prefixed `prt_` and Salesforce `evt_` (lexicographical order ensures both sides agree).
+- **Same field:** We apply **Field-Level Last-Write-Wins (LWW)** using `occurred_at` (UTC), assuming NTP-synchronized clocks with bounded skew (<5 seconds) between Salesforce and our API servers.
+  - If timestamps are identical to the millisecond, tie-break deterministically on `(occurred_at, event_id)` where portal edits generate synthetic `event_id`s prefixed `prt_` and Salesforce `evt_` (lexicographical order ensures deterministic resolution on our side).
   - **History is never dropped:** Even if an edit loses LWW (`applied = FALSE`), it is still written to `field_history` with its `old_value`, `new_value`, `changed_by`, and `occurred_at`.
 
 ---
@@ -241,17 +249,18 @@ CREATE INDEX idx_outbox_ready ON sync_outbox (next_retry_at, id)
 
 ### How We Drain It
 - When Salesforce recovers, the Sync Worker drains `sync_outbox` in FIFO order (`ORDER BY id`) using `FOR UPDATE SKIP LOCKED` under a **70 req/s** token-bucket cap (leaving **30 req/s headroom** below the 100 req/s hard limit for live post-outage edits and retries).
-- Simultaneously, a one-time **Reconciliation Sweep** queries Salesforce for records with `LastModifiedDate >= outage_start - 5m` to recover any webhooks Salesforce dropped during the 6 hours, feeding them through the exact same per-field LWW logic.
+- Simultaneously, a one-time **Reconciliation Sweep** queries Salesforce for records with `LastModifiedDate >= outage_start - 5m` to recover any webhooks Salesforce dropped during the 6 hours. Because `query()` returns record-level `LastModifiedDate` (not per-field timestamps), the sweep skips records where `LastModifiedBy == sync-bot@tequity.tech` and otherwise only updates fields whose local `field_state.last_occurred_at < sf.LastModifiedDate`.
 
 ### Minutes of Arithmetic
 - **Assumed peak portal edit rate:** $10 \text{ edits/sec}$
 - **Outage duration:** $6 \text{ hours} = 6 \times 3600 = 21,600 \text{ seconds}$
 - **Total queued outbound calls:**
   $$10 \text{ edits/sec} \times 21,600 \text{ sec} = 216,000 \text{ requests}$$
+- **Reconciliation Sweep API calls:** At 10 SF edits/sec over 6 hours (up to 216,000 records) and 2,000 records per Salesforce `query`/`queryMore` page, the sweep consumes $\lceil 216,000 / 2,000 \rceil = \mathbf{108 \text{ requests}}$ (~1.5 seconds at 70 req/s), which is negligible.
 - **Sustained drain rate (with 30% safety headroom below 100 req/s cap):** $70 \text{ req/sec}$
 - **Time to drain:**
-  $$\frac{216,000 \text{ requests}}{70 \text{ req/sec}} = 3,085.7 \text{ seconds} \approx \mathbf{51.4 \text{ minutes}}$$
-*(Note: If new live portal edits continue arriving at 10 edits/sec during recovery, net drain rate is $70 - 10 = 60 \text{ req/sec}$, giving $216,000 / 60 = 3,600 \text{ sec} = \mathbf{60.0 \text{ minutes}}$.)*
+  $$\frac{216,000 + 108 \text{ requests}}{70 \text{ req/sec}} = 3,087.3 \text{ seconds} \approx \mathbf{51.5 \text{ minutes}}$$
+*(Note: If new live portal edits continue arriving at 10 edits/sec during recovery, net drain rate is $70 - 10 = 60 \text{ req/sec}$, giving $216,108 / 60 = 3,601.8 \text{ sec} = \mathbf{60.0 \text{ minutes}}$.)*
 
 ---
 
